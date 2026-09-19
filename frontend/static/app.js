@@ -2,6 +2,18 @@ console.log("🔥 app.js CARGADO");
 
 document.addEventListener("DOMContentLoaded", () => {
 
+  // DEBUG CLIENT: puente genérico; solo envía cuando se invoca y absorbe fallos.
+  function debugClient(event, data) {
+    try {
+      fetch("/api/debug/client", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event, timestamp: Date.now(), ...data, debugEvent: event })
+      }).catch(() => {});
+    } catch (_) {}
+  }
+  // FIN DEBUG CLIENT
+
   /* ==========================
      STATE HELPERS
   ========================== */
@@ -47,13 +59,6 @@ document.addEventListener("DOMContentLoaded", () => {
     localStorage.removeItem(getLastEpisodeKey(serie, season));
     localStorage.removeItem(`last-season-${serie}`);
 
-    playlist = [];
-    currentVideoId = null;
-    currentIndex = -1;
-
-    player.pause();
-    player.removeAttribute("src");
-    player.load();
   }
 
 
@@ -138,6 +143,95 @@ document.addEventListener("DOMContentLoaded", () => {
     console.error("❌ player o video-list no encontrados");
     return;
   }
+
+  // TEMPORAL VIDEO DEBUG: solo observación; retirar tras diagnosticar buffering.
+  let videoDebugInterval = null;
+
+  function getVideoDebugBuffer() {
+    const ranges = player.buffered;
+    const currentTime = player.currentTime;
+    const buffered = [];
+    let bufferAhead = 0;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = ranges.start(i);
+      const end = ranges.end(i);
+      buffered.push({ start, end });
+      if (start <= currentTime && currentTime <= end) {
+        bufferAhead = end - currentTime;
+      }
+    }
+    return { buffered, bufferAhead };
+  }
+
+  function stopVideoDebugSamples() {
+    if (videoDebugInterval !== null) {
+      clearInterval(videoDebugInterval);
+      videoDebugInterval = null;
+    }
+  }
+
+  [
+    "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough",
+    "play", "playing", "waiting", "stalled", "seeking", "seeked",
+    "pause", "ended", "error"
+  ].forEach(eventName => {
+    player.addEventListener(eventName, () => {
+      try {
+        if (["loadstart", "pause", "ended", "error"].includes(eventName)) {
+          stopVideoDebugSamples();
+        }
+        if ((eventName === "play" || eventName === "playing") &&
+            !player.paused && !player.ended && videoDebugInterval === null) {
+          const sampledVideoId = currentVideoId;
+          const sampledSrc = player.src;
+          videoDebugInterval = setInterval(() => {
+            try {
+              if (player.paused || player.ended || player.error ||
+                  currentVideoId !== sampledVideoId || player.src !== sampledSrc) {
+                stopVideoDebugSamples();
+                return;
+              }
+              debugClient("[VIDEO SAMPLE]", {
+                videoId: currentVideoId,
+                currentTime: player.currentTime,
+                duration: player.duration,
+                readyState: player.readyState,
+                networkState: player.networkState,
+                paused: player.paused,
+                seeking: player.seeking,
+                ...getVideoDebugBuffer()
+              });
+            } catch (_) {} // Un fallo diagnóstico no afecta al reproductor.
+          }, 5000);
+        }
+        const details = {
+          event: eventName,
+          videoId: currentVideoId,
+          currentTime: player.currentTime,
+          duration: player.duration,
+          paused: player.paused,
+          seeking: player.seeking,
+          readyState: player.readyState,
+          networkState: player.networkState,
+          playbackRate: player.playbackRate,
+          ...getVideoDebugBuffer(),
+          timestamp: Date.now()
+        };
+        if (["waiting", "stalled", "error"].includes(eventName)) {
+          details.currentSrc = player.currentSrc;
+          details.error = {
+            code: player.error?.code ?? null,
+            message: player.error?.message ?? null
+          };
+        }
+        debugClient("[VIDEO EVENT]", details);
+      } catch (_) {} // Un fallo diagnóstico no afecta al reproductor.
+    });
+  });
+  player.addEventListener("emptied", stopVideoDebugSamples);
+  player.addEventListener("abort", stopVideoDebugSamples);
+  window.addEventListener("pagehide", stopVideoDebugSamples);
+  // FIN TEMPORAL VIDEO DEBUG
 
   /* ==========================
      CARGA SINCRONIZADA
@@ -334,51 +428,111 @@ document.addEventListener("DOMContentLoaded", () => {
     const items = getContinueWatching();
     if (!items.length) return;
 
-    const section = document.createElement("div");
-    section.style.marginBottom = "16px";
+    // 🔹 Contenedor principal vertical
+    const container = document.createElement("div");
+    container.style.marginBottom = "24px";
 
+    // 🔹 Título
     const title = document.createElement("h3");
     title.textContent = "▶ Continuar viendo";
-    title.style.margin = "8px 0";
-    section.appendChild(title);
+    title.style.margin = "8px 0 12px 0";
+    container.appendChild(title);
+
+    // 🔹 Wrapper horizontal
+    const section = document.createElement("div");
+    section.className = "continue-section";
 
     items.forEach(item => {
 
-      const row = document.createElement("div");
-      row.style.padding = "6px 0";
-      row.style.cursor = "pointer";
-      row.style.opacity = "0.9";
+      const card = document.createElement("div");
+      card.className = "continue-card";
+      card.setAttribute("tabindex", "0");
+      card.classList.add("focusable");
 
-      const percent = item.duration
-        ? Math.floor((item.progress / item.duration) * 100)
-        : 0;
+      // ==========================
+      // THUMBNAIL
+      // ==========================
+
+      const thumbnail = document.createElement("img");
+      thumbnail.className = "continue-thumb";
+
+      let coverPath = null;
 
       if (item.type === "movie") {
-
         const movieName = item.id.split("/")[1];
-        row.textContent = `🎬 ${movieName} — ${percent}%`;
-
+        coverPath = moviesData[movieName]?.cover;
       } else {
-
         const parts = item.id.split("/");
         const serieName = parts[1];
+        coverPath = libraryData[serieName]?.cover;
+      }
+
+      if (coverPath) {
+        thumbnail.src = `/media/${coverPath}`;
+      }
+
+      card.appendChild(thumbnail);
+
+      // ==========================
+      // INFO (Episodio o Película)
+      // ==========================
+
+      const info = document.createElement("div");
+      info.className = "continue-info";
+
+      if (item.type === "episode") {
+
+        const parts = item.id.split("/");
         const filename = parts[parts.length - 1];
-
         const match = filename.match(/S(\d{2})E(\d{2})/i);
-
-        let episodeLabel = filename;
 
         if (match) {
           const season = parseInt(match[1]);
           const episode = parseInt(match[2]);
-          episodeLabel = `T${season} · E${episode}`;
+          info.textContent = `T${season} · E${episode}`;
+        } else {
+          info.textContent = filename;
         }
 
-        row.textContent = `📺 ${serieName} — ${episodeLabel} (${percent}%)`;
+      } else {
+
+        const movieName = item.id.split("/")[1];
+        info.textContent = movieName;
       }
 
-      // 🔥 AQUÍ VA TODA LA LÓGICA
-      row.onclick = () => {
+      card.appendChild(info);
+
+      // ==========================
+      // BARRA DE PROGRESO
+      // ==========================
+
+      let percent = 0;
+
+      if (
+        typeof item.progress === "number" &&
+        typeof item.duration === "number" &&
+        item.duration > 0
+      ) {
+        percent = Math.floor((item.progress / item.duration) * 100);
+      }
+
+      if (percent > 0) {
+        const progressBarContainer = document.createElement("div");
+        progressBarContainer.className = "progress-bar-container";
+
+        const progressBar = document.createElement("div");
+        progressBar.className = "progress-bar";
+        progressBar.style.width = percent + "%";
+
+        progressBarContainer.appendChild(progressBar);
+        card.appendChild(progressBarContainer);
+      }
+
+      // ==========================
+      // CLICK / REPRODUCCIÓN
+      // ==========================
+
+      card.onclick = () => {
 
         if (item.type === "movie") {
 
@@ -400,7 +554,6 @@ document.addEventListener("DOMContentLoaded", () => {
           currentSeason = seasonName;
           navMode = "episodes";
 
-          // Reconstruir playlist correctamente
           playlist = libraryData[currentSerie].seasons[currentSeason].map(ep => ({
             id: ep.path,
             path: ep.path,
@@ -416,10 +569,17 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       };
 
-      section.appendChild(row);
+      section.appendChild(card);
     });
 
-    videoList.appendChild(section);
+    container.appendChild(section);
+    videoList.appendChild(container);
+
+    // 🔹 Dar foco inicial automático (modo TV)
+    setTimeout(() => {
+      const firstCard = section.querySelector(".focusable");
+      if (firstCard) firstCard.focus();
+    }, 50);
   }
 
 
@@ -608,6 +768,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
 
     player.play();
+    updateNextEpisodeButton();
     renderPlaylist();
   }
 
@@ -630,7 +791,37 @@ document.addEventListener("DOMContentLoaded", () => {
     player.play();
   }
 
+  function updateNextEpisodeButton() {
+
+    const existing = document.getElementById("next-episode-btn");
+    if (existing) existing.remove();
+
+    if (navMode !== "episodes") return;
+
+    const nextIndex = currentIndex + 1;
+    if (!playlist[nextIndex]) return;
+
+    const btn = document.createElement("button");
+    btn.id = "next-episode-btn";
+    btn.textContent = "⏭ Siguiente episodio";
+
+    btn.onclick = () => {
+      if (finishTimeout) {
+        clearTimeout(finishTimeout);
+        finishTimeout = null;
+      }
+      playVideoByIndex(nextIndex);
+    };
+
+    const wrapper = document.getElementById("player-wrapper");
+    wrapper.appendChild(btn);
+
+    showNextEpisodeButton();   // 👈 lo mostramos al crearlo
+  }
+
   function showEndOfSeasonOverlay() {
+    const nextBtn = document.getElementById("next-episode-btn");
+    if (nextBtn) nextBtn.remove();
 
     if (document.getElementById("end-overlay")) return;
 
@@ -702,13 +893,39 @@ document.addEventListener("DOMContentLoaded", () => {
     // 🔹 Botones
 
     document.getElementById("restart-btn").onclick = () => {
+
+      if (finishTimeout) {
+        clearTimeout(finishTimeout);
+        finishTimeout = null;
+      }
+
       clearAuto();
 
       resetSeasonProgress(currentSerie, currentSeason);
 
       document.body.removeChild(overlay);
 
-      renderSeasons(); // volver al listado de temporadas
+      // 🔥 Reset REAL del player
+      player.pause();
+      player.currentTime = 0;
+      player.removeAttribute("src");
+      player.load();
+
+      // 🔥 Reconstruir playlist
+      playlist = libraryData[currentSerie].seasons[currentSeason].map(ep => ({
+        id: ep.path,
+        path: ep.path,
+        title: `${currentSeason} · Episodio ${ep.episode}`
+      }));
+
+      currentIndex = -1; // importante
+      navMode = "episodes";
+
+      // 🔥 Pequeño delay para romper el ciclo del timeupdate
+      setTimeout(() => {
+        playVideoByIndex(0);
+      }, 50);
+
     };
 
 
@@ -830,5 +1047,74 @@ document.addEventListener("DOMContentLoaded", () => {
 
   });
 
+  document.addEventListener("keydown", (e) => {
 
-});
+    const focused = document.activeElement;
+
+    if (!focused.classList.contains("focusable")) return;
+
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const next = focused.nextElementSibling;
+      if (next) {
+        next.focus();
+        next.scrollIntoView({ behavior: "smooth", inline: "center" });
+      }
+    }
+
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const prev = focused.previousElementSibling;
+      if (prev) {
+        prev.focus();
+        prev.scrollIntoView({ behavior: "smooth", inline: "center" });
+      }
+    }
+
+  });
+
+  /* ==========================
+   BOTÓN SIGUIENTE EPISODIO
+========================== */
+
+  let nextBtnHideTimeout = null;
+
+  function showNextEpisodeButton() {
+    const btn = document.getElementById("next-episode-btn");
+    if (!btn) return;
+
+    btn.style.opacity = "1";
+    btn.style.pointerEvents = "auto";
+
+    if (nextBtnHideTimeout) clearTimeout(nextBtnHideTimeout);
+
+    nextBtnHideTimeout = setTimeout(() => {
+      btn.style.opacity = "0";
+      btn.style.pointerEvents = "none";
+    }, 2500);
+  }
+
+  const wrapper = document.getElementById("player-wrapper");
+
+  // Mouse (PC)
+  if (wrapper) {
+    wrapper.addEventListener("mousemove", () => {
+      if (navMode === "episodes") {
+        showNextEpisodeButton();
+      }
+    });
+  }
+
+  // Teclado (TV / PC)
+  document.addEventListener("keydown", () => {
+    if (navMode === "episodes") {
+      showNextEpisodeButton();
+    }
+  });
+
+  // DEBUG (puedes borrar después)
+  document.addEventListener("keydown", (e) => {
+    console.log("KEY:", e.key);
+  });
+
+  });

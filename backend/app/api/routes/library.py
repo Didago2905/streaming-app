@@ -4,9 +4,18 @@ import re
 
 router = APIRouter()
 
-MEDIA_ROOT = Path(r"D:\Media")
+import os
+from pathlib import Path
+
+# Si existe variable de entorno MEDIA_ROOT la usamos.
+# Si no, usamos la carpeta /media dentro del proyecto.
+DEFAULT_MEDIA = Path(__file__).resolve().parents[4] / "media"
+
+MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", DEFAULT_MEDIA))
+
 SERIES_ROOT = MEDIA_ROOT / "Series"
 MOVIES_ROOT = MEDIA_ROOT / "Movies"
+
 
 SUPPORTED_EXTENSIONS = {".mp4"}
 

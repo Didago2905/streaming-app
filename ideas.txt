@@ -1,0 +1,1 @@
+el timeupdate es la funcion mas importante del proyecto 

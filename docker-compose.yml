@@ -1,0 +1,12 @@
+services:
+  ritmo:
+    build: .
+    container_name: ritmo-app
+    ports:
+      - "8000:8000"
+    volumes:
+      - D:/Media:/app/media
+    environment:
+      - MEDIA_ROOT=/app/media
+    restart: unless-stopped
+    command: uvicorn backend.app.main:app --host 0.0.0.0 --port 8000

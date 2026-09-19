@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>R.I.T.M.O. · Laboratorio</title>
+  <link rel="stylesheet" href="/static/laboratorio/laboratorio.css">
+  <script src="/static/laboratorio/laboratorio.js?v=3c" defer></script>
+  <script src="/static/laboratorio/player-lab.js?v=3c" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">R.I.T.M.O.</p>
+      <h1>Laboratorio</h1>
+      <p>Experimento 1 · Capacidades del navegador</p>
+      <p>Ficha de APIs y soporte declarado. No reproduce multimedia ni verifica reproducción real.</p>
+      <button id="run-diagnostic" type="button">Ejecutar diagnóstico</button>
+      <button id="send-snapshot" type="button" disabled>Enviar resultado al servidor</button>
+      <p id="send-status" role="status">Ejecuta un diagnóstico para habilitar el envío.</p>
+      <p id="status" role="status">Sin ejecutar. Pulsa el botón para consultar este dispositivo.</p>
+    </header>
+    <section aria-labelledby="player-lab-title">
+      <h2 id="player-lab-title">PLAYER LAB — EVA E01 DASH</h2>
+      <p id="player-status" role="status">Shaka sin inicializar.</p>
+      <button id="load-eva" type="button">Cargar EVA E01</button>
+      <video id="lab-video" controls preload="none" style="width:100%;max-height:65vh"></video>
+      <label for="lab-audio">Audio</label><select id="lab-audio" disabled></select>
+      <label for="lab-text">Subtítulos</label><select id="lab-text" disabled></select>
+      <button id="text-off" disabled type="button">Desactivar subtítulos</button>
+      <details><summary>Pistas reportadas por Shaka</summary><pre id="lab-tracks"></pre></details>
+      <pre id="lab-events" aria-label="Eventos Player Lab" style="max-height:320px;overflow:auto"></pre>
+    </section>
+    <div id="results" hidden>
+      <section aria-labelledby="environment-title">
+        <h2 id="environment-title">Entorno</h2>
+        <dl id="environment"></dl>
+      </section>
+      <section aria-labelledby="media-title">
+        <h2 id="media-title">Video / Media APIs</h2>
+        <dl id="media"></dl>
+      </section>
+      <section aria-labelledby="codecs-title">
+        <h2 id="codecs-title">Codecs</h2>
+        <p>Respuestas independientes del navegador. Una respuesta vacía se muestra como "".</p>
+        <h3>video.canPlayType()</h3>
+        <dl id="codecs"></dl>
+        <h3>MediaSource.isTypeSupported()</h3>
+        <dl id="mse"></dl>
+        <h3>MediaCapabilities · AAC (Experimento 3C)</h3>
+        <p>Capacidad declarada. No valida la configuración AAC ni los segmentos de este archivo.</p>
+        <dl id="aacCapabilities"></dl>
+      </section>
+      <section aria-labelledby="input-title">
+        <h2 id="input-title">Input APIs</h2>
+        <p>Solo presencia. No se capturan entradas ni se consultan dispositivos conectados.</p>
+        <dl id="input"></dl>
+      </section>
+      <section aria-labelledby="snapshot-title">
+        <h2 id="snapshot-title">Snapshot JSON</h2>
+        <pre id="snapshot" tabindex="0" aria-label="Snapshot completo en JSON"></pre>
+      </section>
+    </div>
+    <noscript>JavaScript debe estar habilitado para ejecutar el diagnóstico.</noscript>
+  </main>
+</body>
+</html>
