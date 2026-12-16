@@ -6,7 +6,7 @@
   <title>R.I.T.M.O. · Laboratorio</title>
   <link rel="stylesheet" href="/static/laboratorio/laboratorio.css">
   <script src="/static/laboratorio/laboratorio.js?v=3c" defer></script>
-  <script src="/static/laboratorio/player-lab.js?v=3c" defer></script>
+  <script src="/static/laboratorio/player-lab.js?v=4-movie-copy" defer></script>
 </head>
 <body>
   <main>
@@ -21,9 +21,14 @@
       <p id="status" role="status">Sin ejecutar. Pulsa el botón para consultar este dispositivo.</p>
     </header>
     <section aria-labelledby="player-lab-title">
-      <h2 id="player-lab-title">PLAYER LAB — EVA E01 DASH</h2>
+      <h2 id="player-lab-title">PLAYER LAB — DASH</h2>
       <p id="player-status" role="status">Shaka sin inicializar.</p>
-      <button id="load-eva" type="button">Cargar EVA E01</button>
+      <label for="lab-specimen">Espécimen</label>
+      <select id="lab-specimen">
+        <option value="/laboratorio-media/eva-e01-dash-b1/manifest.mpd">EVA E01 — B1</option>
+        <option value="/laboratorio-media/28-days-later-dash/manifest.mpd">28 días después — COPY</option>
+      </select>
+      <button id="load-eva" type="button">Cargar espécimen</button>
       <video id="lab-video" controls preload="none" style="width:100%;max-height:65vh"></video>
       <label for="lab-audio">Audio</label><select id="lab-audio" disabled></select>
       <label for="lab-text">Subtítulos</label><select id="lab-text" disabled></select>

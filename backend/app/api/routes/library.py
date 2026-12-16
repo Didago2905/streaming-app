@@ -19,6 +19,12 @@ MOVIES_ROOT = MEDIA_ROOT / "Movies"
 
 SUPPORTED_EXTENSIONS = {".mp4"}
 
+# Alternativa validada; el path MP4 sigue siendo la identidad del episodio.
+DASH_URLS = {
+    "Series/Neon Genesis Evangelion/Season 01/Neo.Genesis.Evangelion.S01E01.mp4":
+        "/laboratorio-media/eva-e01-dash-b1/manifest.mpd",
+}
+
 
 def find_cover(directory: Path) -> str | None:
     """
@@ -50,79 +56,89 @@ def find_cover(directory: Path) -> str | None:
 def get_library():
     library = {}
 
-    if not SERIES_ROOT.exists():
-        return library
-
-    for serie_dir in sorted(SERIES_ROOT.iterdir()):
-        if not serie_dir.is_dir():
+    for series_root in (SERIES_ROOT, Path(r"E:\Media") / "Series"):
+        if not series_root.exists():
             continue
 
-        serie_name = serie_dir.name
-        cover_file = find_cover(serie_dir)
-
-        library[serie_name] = {
-            "cover": f"Series/{serie_name}/{cover_file}" if cover_file else None,
-            "seasons": {},
-        }
-
-        for season_dir in sorted(serie_dir.iterdir()):
-            if not season_dir.is_dir():
+        for serie_dir in sorted(series_root.iterdir()):
+            if not serie_dir.is_dir():
                 continue
 
-            episodes = []
+            serie_name = serie_dir.name
+            cover_file = find_cover(serie_dir)
+            serie = library.setdefault(serie_name, {"cover": None, "seasons": {}})
+            if serie["cover"] is None and cover_file:
+                serie["cover"] = f"Series/{serie_name}/{cover_file}"
 
-            for video in sorted(season_dir.iterdir()):
-                if video.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            for season_dir in sorted(serie_dir.iterdir()):
+                if not season_dir.is_dir():
                     continue
 
-                episode_number = extract_episode_number(video.name)
-                if episode_number is None:
-                    continue
+                episodes = serie["seasons"].get(season_dir.name, [])
+                seen_paths = {episode["path"] for episode in episodes}
 
-                episodes.append(
-                    {
-                        "episode": episode_number,
-                        "path": video.relative_to(MEDIA_ROOT).as_posix(),
-                    }
-                )
+                for video in sorted(season_dir.iterdir()):
+                    if video.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                        continue
 
-            if episodes:
-                episodes.sort(key=lambda e: e["episode"])
-                library[serie_name]["seasons"][season_dir.name] = episodes
+                    episode_number = extract_episode_number(video.name)
+                    if episode_number is None:
+                        continue
 
-    return library
+                    logical_path = video.relative_to(series_root.parent).as_posix()
+                    if logical_path in seen_paths:
+                        continue
+
+                    episodes.append(
+                        {
+                            "episode": episode_number,
+                            "path": logical_path,
+                            **({"dashUrl": DASH_URLS[logical_path]}
+                               if logical_path in DASH_URLS else {}),
+                        }
+                    )
+                    seen_paths.add(logical_path)
+
+                if episodes:
+                    episodes.sort(key=lambda e: (e["episode"], e["path"]))
+                    serie["seasons"][season_dir.name] = episodes
+
+    return dict(sorted(library.items()))
 
 
 @router.get("/movies")
 def get_movies():
     movies = {}
 
-    if not MOVIES_ROOT.exists():
-        return movies
-
-    for movie_dir in sorted(MOVIES_ROOT.iterdir()):
-        if not movie_dir.is_dir():
+    for movies_root in (MOVIES_ROOT, Path(r"E:\Media") / "Movies"):
+        if not movies_root.exists():
             continue
 
-        movie_name = movie_dir.name
+        for movie_dir in sorted(movies_root.iterdir()):
+            if not movie_dir.is_dir():
+                continue
 
-        # Buscar cover
-        cover_file = find_cover(movie_dir)
+            movie_name = movie_dir.name
+            if movie_name in movies:
+                continue
 
-        # Buscar archivo de video
-        movie_file = None
-        for file in movie_dir.iterdir():
-            if file.suffix.lower() in SUPPORTED_EXTENSIONS:
-                movie_file = file
-                break
+            # Buscar cover
+            cover_file = find_cover(movie_dir)
 
-        if movie_file:
-            movies[movie_name] = {
-                "cover": f"Movies/{movie_name}/{cover_file}" if cover_file else None,
-                "path": movie_file.relative_to(MEDIA_ROOT).as_posix(),
-            }
+            # Buscar archivo de video
+            movie_file = None
+            for file in movie_dir.iterdir():
+                if file.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    movie_file = file
+                    break
 
-    return movies
+            if movie_file:
+                movies[movie_name] = {
+                    "cover": f"Movies/{movie_name}/{cover_file}" if cover_file else None,
+                    "path": movie_file.relative_to(movies_root.parent).as_posix(),
+                }
+
+    return dict(sorted(movies.items()))
 
 
 def extract_episode_number(filename: str) -> int | None:

@@ -2,6 +2,7 @@
 (() => {
   const video = document.getElementById('lab-video');
   const load = document.getElementById('load-eva');
+  const specimen = document.getElementById('lab-specimen');
   const audio = document.getElementById('lab-audio');
   const text = document.getElementById('lab-text');
   const off = document.getElementById('text-off');
@@ -118,8 +119,12 @@
   });
   load.addEventListener('click', async () => {
     load.disabled = true;
-    log('SHAKA LOAD START');
-    status.textContent = 'Cargando Shaka y EVA E01…';
+    specimen.disabled = true;
+    const manifest = specimen.value;
+    const specimenName = specimen.selectedOptions[0].textContent;
+    pendingPlayback = null;
+    log('SHAKA LOAD START', {manifest, specimen: specimenName});
+    status.textContent = `Cargando Shaka y ${specimenName}…`;
     try {
       if (!window.shaka) await new Promise((resolve, reject) => {
         const script = document.createElement('script');
@@ -136,18 +141,20 @@
         player.addEventListener('error', e => error(e.detail));
         for (const event of ['variantchanged', 'textchanged', 'texttrackvisibility']) player.addEventListener(event, () => { tracks(); });
       }
-      await player.load('/laboratorio-media/eva-e01-dash-b1/manifest.mpd');
+      await player.load(manifest);
       failed = false;
       pendingPlayback = null;
       const found = tracks();
-      log('SHAKA LOAD SUCCESS', {version: shaka.Player.version});
+      log('SHAKA LOAD SUCCESS', {version: shaka.Player.version, manifest});
       log('TRACKS DISCOVERED', found);
-      const preferred = found.audio.find(t => t.label?.includes('Locomotion'));
+      const preferred = manifest.includes('/eva-e01-dash-b1/')
+        ? found.audio.find(t => t.label?.includes('Locomotion'))
+        : found.audio.find(t => t.roles?.includes('main'));
       if (preferred) await switchAudio(audioKey(preferred));
       const subtitle = found.text.find(t => t.label?.endsWith('1'));
       if (subtitle) await switchText(subtitle.id);
-      status.textContent = `Cargado · Shaka ${shaka.Player.version} · ${found.audio.length} audios · ${found.text.length} subtítulos. Pulsa reproducir.`;
+      status.textContent = `${specimenName} · Shaka ${shaka.Player.version} · ${found.audio.length} audios · ${found.text.length} subtítulos. Pulsa reproducir.`;
     } catch (err) { error(err); }
-    finally { load.disabled = false; }
+    finally { load.disabled = false; specimen.disabled = false; }
   });
 })();

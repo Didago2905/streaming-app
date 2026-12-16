@@ -1,8 +1,9 @@
 print("🔥 USANDO backend/app/main.py 🔥")
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pathlib import Path
 import json
 import time
@@ -81,7 +82,18 @@ for path, name in [
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Media (Series / Movies / etc)
-app.mount("/media", StaticFiles(directory=MEDIA_ROOT), name="media")
+primary_media = StaticFiles(directory=MEDIA_ROOT)
+secondary_media = StaticFiles(directory=Path(r"E:\Media"), check_dir=False)
+
+
+@app.api_route("/media/{path:path}", methods=["GET", "HEAD"], name="media")
+async def serve_media(path: str, request: Request):
+    try:
+        return await primary_media.get_response(path, request.scope)
+    except StarletteHTTPException as exc:
+        if exc.status_code != 404:
+            raise
+    return await secondary_media.get_response(path, request.scope)
 
 # Espécimen experimental: no expone source ni resultados del Laboratorio.
 app.mount("/laboratorio-media/eva-e01-dash", StaticFiles(
@@ -93,6 +105,11 @@ app.mount("/laboratorio-media/eva-e01-dash-b1", StaticFiles(
     directory=BASE_DIR / "laboratorio" / "media" / "eva-e01-dash" / "presentation-b1",
     check_dir=False,
 ), name="laboratorio-eva-e01-b1")
+
+app.mount("/laboratorio-media/28-days-later-dash", StaticFiles(
+    directory=BASE_DIR / "laboratorio" / "media" / "28-days-later-dash" / "presentation",
+    check_dir=False,
+), name="laboratorio-28-days-later")
 
 # ==========================
 # FRONTEND

@@ -89,6 +89,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const contentId = key.replace("content-", "");
 
+      // Ocultar contenido ausente del catálogo sin borrar su progreso persistido.
+      const available = state.type === "episode"
+        ? Object.values(libraryData).some(serie =>
+            Object.values(serie.seasons).some(episodes =>
+              episodes.some(episode => episode.path === contentId)))
+        : Object.values(moviesData).some(movie => movie.path === contentId);
+      if (!available) return;
+
       let groupKey;
 
       if (state.type === "episode") {
@@ -135,6 +143,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let lastProgressSave = 0;
   let finishTimeout = null;
+  let autoNextTimeout = null;
+  let seasonRestartTimeout = null;
 
   const player = document.getElementById("player");
   const videoList = document.getElementById("video-list");
@@ -143,6 +153,328 @@ document.addEventListener("DOMContentLoaded", () => {
     console.error("❌ player o video-list no encontrados");
     return;
   }
+
+  // Compartir el video con legacy sin inicializar MediaSource hasta cargar DASH.
+  let shakaPlayer = null;
+  let shakaAttachPromise = null;
+  try {
+    shakaPlayer = new shaka.Player();
+    shakaAttachPromise = shakaPlayer.attach(player, false);
+    shakaAttachPromise.catch(error => {
+      console.error("No se pudo asociar Shaka al video", error);
+    });
+  } catch (error) {
+    console.error("No se pudo inicializar Shaka", error);
+  }
+
+  let playbackLoadId = 0;
+  let playbackLoadQueue = Promise.resolve();
+  let playbackLoading = false;
+  let shakaOwnsVideo = false;
+  let shakaReleasePromise = null;
+  let shakaDetaching = false;
+  let clearLegacyLoad = null;
+  let removeShakaAudio = null;
+  const audioKey = t => JSON.stringify([t.language, t.label, t.roles, t.channelsCount, t.audioSamplingRate, t.codecs]);
+
+  function showShakaAudio(isCurrent) {
+    if (removeShakaAudio) removeShakaAudio();
+    const control = document.createElement("label");
+    control.textContent = "Audio: ";
+    control.style.display = "block";
+    control.style.padding = "8px 0";
+    const select = document.createElement("select");
+    control.appendChild(select);
+    let removed = false;
+    let switching = false;
+    const active = () => !removed && isCurrent() && shakaOwnsVideo;
+    const refresh = () => {
+      if (!active()) return;
+      const tracks = shakaPlayer.getAudioTracks();
+      select.replaceChildren();
+      for (const track of tracks) {
+        const option = document.createElement("option");
+        option.value = audioKey(track);
+        option.textContent = `${track.label || track.language}${track.channelsCount ? ` · ${track.channelsCount} canales` : ""}`;
+        option.selected = track.active;
+        select.appendChild(option);
+      }
+      if (!tracks.some(t => t.active)) select.selectedIndex = -1;
+      control.hidden = tracks.length < 2;
+      // hidden no debe ser anulado por el display inline del label.
+      control.style.display = control.hidden ? "none" : "block";
+      select.disabled = switching || tracks.length < 2;
+    };
+    select.onchange = async () => {
+      if (!active() || switching) return;
+      const key = select.value;
+      const requested = shakaPlayer.getAudioTracks().find(t => audioKey(t) === key);
+      switching = true;
+      select.disabled = true;
+      try {
+        if (!requested) throw new Error("Pista de audio no encontrada");
+        await shakaPlayer.selectAudioTrack(requested);
+      } catch (error) {
+        if (active()) console.error("No se pudo cambiar la pista de audio", error);
+      } finally {
+        switching = false;
+        // Mostrar la pista real, también si Shaka rechazó la selección.
+        refresh();
+      }
+    };
+    const cleanup = () => {
+      removed = true;
+      select.onchange = null;
+      control.remove();
+      shakaPlayer.removeEventListener("trackschanged", refresh);
+      shakaPlayer.removeEventListener("audiotrackschanged", refresh);
+      window.removeEventListener("pagehide", cleanup);
+      if (removeShakaAudio === cleanup) removeShakaAudio = null;
+    };
+    removeShakaAudio = cleanup;
+    shakaPlayer.addEventListener("trackschanged", refresh);
+    shakaPlayer.addEventListener("audiotrackschanged", refresh);
+    window.addEventListener("pagehide", cleanup);
+    player.insertAdjacentElement("afterend", control);
+    refresh();
+  }
+
+  function loadPlayback(mp4Url, dashUrl = null, startTime = 0) {
+    const loadId = ++playbackLoadId;
+    const isCurrent = () => loadId === playbackLoadId;
+    const resumeTime = Number.isFinite(startTime) && startTime > 0 ? startTime : 0;
+    playbackLoading = true;
+    player.pause();
+    clearTimeout(finishTimeout);
+    finishTimeout = null;
+    clearInterval(autoNextTimeout);
+    autoNextTimeout = null;
+    clearTimeout(seasonRestartTimeout);
+    seasonRestartTimeout = null;
+    if (clearLegacyLoad) clearLegacyLoad();
+    if (removeShakaAudio) removeShakaAudio();
+    if (removeShakaB1Audio) removeShakaB1Audio();
+
+    // Interrumpir ahora, no detrás del load() que se quiere cancelar.
+    // Capturar el error evita rechazos sin manejar mientras termina la cola.
+    if (shakaOwnsVideo && !shakaReleasePromise && !shakaDetaching) {
+      shakaReleasePromise = shakaPlayer.unload(false).then(
+        () => null, error => error
+      );
+    }
+
+    const playCurrent = () => {
+      if (!isCurrent()) return;
+      playbackLoading = false;
+      lastProgressSave = Date.now();
+      player.play().catch(error => {
+        if (isCurrent()) console.error("No se pudo iniciar la reproducción", error);
+      });
+    };
+
+    // La cola espera tanto la carga anterior como su cancelación antes de
+    // entregar el video a otra fuente. Legacy siempre recibe Shaka detached.
+    playbackLoadQueue = playbackLoadQueue.then(async () => {
+      if (!isCurrent()) return false;
+      if (shakaAttachPromise) await shakaAttachPromise.catch(() => {});
+      if (!isCurrent()) return false;
+      if (shakaReleasePromise) {
+        const releaseError = await shakaReleasePromise;
+        if (releaseError) throw releaseError;
+      }
+      if (shakaOwnsVideo || shakaAttachPromise) {
+        shakaDetaching = true;
+        try {
+          await shakaPlayer.detach();
+        } finally {
+          shakaDetaching = false;
+        }
+        shakaOwnsVideo = false;
+        shakaAttachPromise = null;
+      }
+      shakaReleasePromise = null;
+      if (!isCurrent()) return false;
+
+      if (dashUrl) {
+        try {
+          if (!shakaPlayer) throw new Error("Shaka no está disponible");
+          player.removeAttribute("src");
+          player.load();
+          shakaOwnsVideo = true;
+          shakaAttachPromise = shakaPlayer.attach(player, false);
+          await shakaAttachPromise;
+          if (!isCurrent()) return false;
+          await shakaPlayer.load(dashUrl, resumeTime, "application/dash+xml");
+          if (!isCurrent()) return false;
+          if (currentVideoId !== null) showShakaAudio(isCurrent);
+          playCurrent();
+          return true;
+        } catch (error) {
+          if (!isCurrent()) return false;
+          // LOAD_INTERRUPTED es cancelación, no un fallo para intentar MP4.
+          if (error?.code === 7000) throw error;
+          console.error("No se pudo cargar DASH; se usará MP4 si está disponible", error);
+          if (removeShakaAudio) removeShakaAudio();
+          if (shakaOwnsVideo) {
+            shakaDetaching = true;
+            try {
+              await shakaPlayer.detach();
+            } finally {
+              shakaDetaching = false;
+            }
+            shakaOwnsVideo = false;
+            shakaAttachPromise = null;
+          }
+        }
+      }
+      if (!isCurrent()) return false;
+      if (!mp4Url) throw new Error("No hay fuente MP4 alternativa");
+
+      const cleanup = () => {
+        player.removeEventListener("loadedmetadata", ready);
+        player.removeEventListener("error", failed);
+        if (clearLegacyLoad === cleanup) clearLegacyLoad = null;
+      };
+      const ready = () => {
+        cleanup();
+        if (!isCurrent()) return;
+        player.currentTime = Number.isFinite(player.duration)
+          ? Math.min(resumeTime, player.duration) : resumeTime;
+        playCurrent();
+      };
+      const failed = () => {
+        cleanup();
+        if (isCurrent()) console.error("No se pudo cargar MP4", player.error);
+      };
+      clearLegacyLoad = cleanup;
+      player.addEventListener("loadedmetadata", ready);
+      player.addEventListener("error", failed);
+      player.src = mp4Url;
+      player.load();
+      return false;
+    }).catch(error => {
+      if (isCurrent()) console.error("No se pudo cambiar la fuente de reproducción", error);
+      return false;
+    });
+    return playbackLoadQueue;
+  }
+
+  // TEMPORAL: puente manual de prueba; no se invoca automáticamente.
+  let removeShakaB1Audio = null;
+  let shakaB1Loading = false;
+  window.testShakaB1 = async function () {
+    if (shakaB1Loading) return;
+    shakaB1Loading = true;
+    if (removeShakaB1Audio) removeShakaB1Audio();
+    try {
+      if (!shakaPlayer) throw new Error("Shaka no está inicializado");
+      // Aislar esta prueba del progreso y de callbacks del contenido anterior.
+      currentVideoId = null;
+      clearTimeout(finishTimeout);
+      finishTimeout = null;
+      clearInterval(autoNextTimeout);
+      autoNextTimeout = null;
+      clearTimeout(seasonRestartTimeout);
+      seasonRestartTimeout = null;
+      if (!await loadPlayback(null, "/laboratorio-media/eva-e01-dash-b1/manifest.mpd")) return;
+      // TEMPORAL: selección manual con las pistas reales, igual que Player Lab.
+      const control = document.createElement("label");
+      control.textContent = "Audio experimental B1: ";
+      const select = document.createElement("select");
+      const tracks = shakaPlayer.getAudioTracks();
+      for (const track of tracks) {
+        const option = document.createElement("option");
+        option.value = audioKey(track);
+        option.textContent = `${track.label || track.language} · ${track.channelsCount} canales`;
+        option.selected = track.active;
+        select.appendChild(option);
+      }
+      if (!tracks.some(t => t.active)) select.selectedIndex = -1;
+      select.disabled = !tracks.length;
+      control.appendChild(select);
+      player.insertAdjacentElement("afterend", control);
+      const source = player.src;
+      let removed = false;
+      let pending = null;
+      const cleanup = () => {
+        removed = true;
+        pending = null;
+        control.remove();
+        player.removeEventListener("timeupdate", observePlayback);
+        player.removeEventListener("seeking", resetObservation);
+        player.removeEventListener("pause", resetObservation);
+        player.removeEventListener("error", cancelObservation);
+        player.removeEventListener("loadstart", checkSource);
+        player.removeEventListener("emptied", checkSource);
+        shakaPlayer.removeEventListener("error", cancelObservation);
+        window.removeEventListener("pagehide", cleanup);
+        if (removeShakaB1Audio === cleanup) removeShakaB1Audio = null;
+      };
+      const checkSource = () => {
+        if (currentVideoId !== null || player.src !== source) cleanup();
+        return removed;
+      };
+      const resetObservation = () => {
+        if (pending) { pending.previousTime = player.currentTime; pending.advance = 0; pending.samples = 0; }
+      };
+      const cancelObservation = () => { pending = null; };
+      const observePlayback = () => {
+        if (checkSource() || !pending) return;
+        const delta = player.currentTime - pending.previousTime;
+        pending.previousTime = player.currentTime;
+        if (player.paused || player.seeking || player.error || player.readyState < 2 || delta <= 0 || delta > 1) {
+          resetObservation();
+          return;
+        }
+        pending.advance += delta;
+        pending.samples++;
+        if (pending.advance >= 1 && pending.samples >= 3) {
+          const active = shakaPlayer.getAudioTracks().find(t => t.active);
+          if (active && audioKey(active) === pending.key) {
+            console.log("[SHAKA B1] PLAYBACK_CONTINUED", {value: true, active, currentTime: player.currentTime, observedAdvance: pending.advance});
+          }
+          pending = null;
+        }
+      };
+      select.onchange = async () => {
+        if (checkSource()) return;
+        const key = select.value;
+        const requested = shakaPlayer.getAudioTracks().find(t => audioKey(t) === key);
+        pending = null;
+        select.disabled = true;
+        console.log("[SHAKA B1] TRACK SWITCH REQUESTED", {requested, currentTime: player.currentTime});
+        try {
+          if (!requested) throw new Error("Pista de audio no encontrada");
+          await shakaPlayer.selectAudioTrack(requested);
+          if (checkSource()) return;
+          const active = shakaPlayer.getAudioTracks().find(t => t.active);
+          const success = !!active && audioKey(active) === key;
+          select.value = active ? audioKey(active) : "";
+          console.log("[SHAKA B1] TRACK ACTIVE", {active});
+          console.log("[SHAKA B1] TRACK_SELECTION_SUCCESS", {value: success, requested, active});
+          if (success) pending = {key, previousTime: player.currentTime, advance: 0, samples: 0};
+        } catch (error) {
+          console.error("[SHAKA B1] TRACK_SELECTION_SUCCESS", {value: false, requested, error});
+        } finally {
+          if (!removed) select.disabled = false;
+        }
+      };
+      player.addEventListener("timeupdate", observePlayback);
+      player.addEventListener("seeking", resetObservation);
+      player.addEventListener("pause", resetObservation);
+      player.addEventListener("error", cancelObservation);
+      player.addEventListener("loadstart", checkSource);
+      player.addEventListener("emptied", checkSource);
+      shakaPlayer.addEventListener("error", cancelObservation);
+      window.addEventListener("pagehide", cleanup);
+      removeShakaB1Audio = cleanup;
+      console.log("[SHAKA B1] Carga completada y reproducción solicitada");
+    } catch (error) {
+      console.error("[SHAKA B1] Error en la prueba manual", error);
+    } finally {
+      shakaB1Loading = false;
+    }
+  };
 
   // TEMPORAL VIDEO DEBUG: solo observación; retirar tras diagnosticar buffering.
   let videoDebugInterval = null;
@@ -245,6 +577,10 @@ document.addEventListener("DOMContentLoaded", () => {
       libraryData = library;
       moviesData = movies;
       renderSeries();
+      // TEMPORAL: activar la misma prueba manual sólo mediante URL explícita.
+      if (new URLSearchParams(window.location.search).get("test") === "shaka-b1") {
+        window.testShakaB1();
+      }
     })
     .catch(err => console.error("❌ Error cargando datos:", err));
 
@@ -539,10 +875,7 @@ document.addEventListener("DOMContentLoaded", () => {
           navMode = "movies";
           currentVideoId = item.id;
 
-          player.src = `/media/${item.id}`;
-          player.load();
-          player.currentTime = item.progress || 0;
-          player.play();
+          loadPlayback(`/media/${item.id}`, null, item.progress || 0);
 
         } else {
 
@@ -557,6 +890,7 @@ document.addEventListener("DOMContentLoaded", () => {
           playlist = libraryData[currentSerie].seasons[currentSeason].map(ep => ({
             id: ep.path,
             path: ep.path,
+            dashUrl: ep.dashUrl,
             title: `${currentSeason} · Episodio ${ep.episode}`
           }));
 
@@ -681,6 +1015,7 @@ document.addEventListener("DOMContentLoaded", () => {
     playlist = libraryData[currentSerie].seasons[currentSeason].map(ep => ({
       id: ep.path,
       path: ep.path,
+      dashUrl: ep.dashUrl,
       title: `${currentSeason} · Episodio ${ep.episode}`
     }));
 
@@ -757,17 +1092,8 @@ document.addEventListener("DOMContentLoaded", () => {
       index
     );
 
-    player.src = `/media/${video.path}`;
-    player.load();
-
     const state = getContentState(currentVideoId);
-    if (state && state.progress !== undefined && state.progress !== null) {
-      player.currentTime = state.progress;
-    }
-
-
-
-    player.play();
+    loadPlayback(`/media/${video.path}`, video.dashUrl, state?.progress ?? 0);
     updateNextEpisodeButton();
     renderPlaylist();
   }
@@ -781,14 +1107,8 @@ document.addEventListener("DOMContentLoaded", () => {
     currentIndex = -1;
     currentVideoId = movie.path;
 
-    player.src = `/media/${movie.path}`;
-    player.load();
     const state = getContentState(currentVideoId);
-    if (state && state.progress) {
-      player.currentTime = state.progress;
-    }
-
-    player.play();
+    loadPlayback(`/media/${movie.path}`, null, state?.progress ?? 0);
   }
 
   function updateNextEpisodeButton() {
@@ -837,7 +1157,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const currentSeasonIndex = seasons.indexOf(currentSeason);
     const hasNextSeason = currentSeasonIndex < seasons.length - 1;
 
-    let autoNextTimeout = null;
+    autoNextTimeout = null;
 
     overlay.innerHTML = `
     <div class="end-box">
@@ -905,16 +1225,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
       document.body.removeChild(overlay);
 
-      // 🔥 Reset REAL del player
+      // El loader libera la fuente anterior al iniciar el primer episodio.
       player.pause();
-      player.currentTime = 0;
-      player.removeAttribute("src");
-      player.load();
 
       // 🔥 Reconstruir playlist
       playlist = libraryData[currentSerie].seasons[currentSeason].map(ep => ({
         id: ep.path,
         path: ep.path,
+        dashUrl: ep.dashUrl,
         title: `${currentSeason} · Episodio ${ep.episode}`
       }));
 
@@ -922,7 +1240,8 @@ document.addEventListener("DOMContentLoaded", () => {
       navMode = "episodes";
 
       // 🔥 Pequeño delay para romper el ciclo del timeupdate
-      setTimeout(() => {
+      seasonRestartTimeout = setTimeout(() => {
+        seasonRestartTimeout = null;
         playVideoByIndex(0);
       }, 50);
 
@@ -961,7 +1280,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   player.addEventListener("timeupdate", () => {
 
-    if (!currentVideoId || !Number.isFinite(player.duration)) return;
+    if (playbackLoading || !currentVideoId || !Number.isFinite(player.duration)) return;
 
     const remaining = player.duration - player.currentTime;
     const now = Date.now();
