@@ -1293,7 +1293,7 @@ document.addEventListener("DOMContentLoaded", () => {
     ) {
 
       const existing = getContentState(currentVideoId) || {
-        type: navMode === "movies" ? "movie" : "episode",
+        type: currentVideoId.startsWith("Movies/") ? "movie" : "episode",
         progress: 0,
         duration: player.duration,
         completed: false,
